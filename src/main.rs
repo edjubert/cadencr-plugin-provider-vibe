@@ -6,8 +6,9 @@
 //!
 //! `run` execs the native ACP binary `vibe-acp` with stdio unchanged.
 //! `models` opens a disposable ACP session against the same binary and
-//! returns the live model and mode selectors observed at `session/new`, so
-//! discovery and the live session always agree on option ids and values. The
+//! returns the live model, mode, and thinking selectors observed at
+//! `session/new`, so discovery and the live session agree on option ids and
+//! values. Model choices carry translated `_meta.cadencr` effort metadata and
 //! mode selector choices carry `_meta.cadencr.permissionMode` host mappings.
 
 use std::ffi::OsString;

@@ -11,8 +11,8 @@ The connector implements the Cadencr provider executable contract:
 | Command | Behavior |
 | --- | --- |
 | `version` | Prints the connector version. |
-| `models --format acp-config-options-v1 --cwd <abs>` | Opens a disposable ACP session against `vibe-acp`, reads the live model and mode selectors from `session/new`, closes the session, and prints the ACP v1 `SessionConfigOption` array. Mode choices carry `_meta.cadencr.permissionMode` host mappings. |
-| `run --protocol acp-v1` | Execs the native `vibe-acp` binary with stdin/stdout/stderr unchanged. Vibe speaks ACP v1 natively, so there is no translation layer. |
+| `models --format acp-config-options-v1 --cwd <abs>` | Opens a disposable ACP session against `vibe-acp`, reads the live model, mode, and thinking selectors from `session/new`, closes the session, and prints the ACP v1 `SessionConfigOption` array. Model choices translate `_meta.thinking_levels` into `_meta.cadencr` effort metadata. Mode choices carry `_meta.cadencr.permissionMode` host mappings. |
+| `run --protocol acp-v1` | Execs the native `vibe-acp` binary with stdin/stdout/stderr unchanged. Vibe speaks ACP v1 natively, so the live stdio stream is not proxied. |
 
 ## Prerequisites
 
@@ -155,9 +155,10 @@ installing it. The settings import flow handles this location automatically.
 ## Notes
 
 - Model discovery uses a real disposable ACP session so the pre-session
-  selectors always match the live session selectors (same binary, same ids).
-  Discovery shares one 9-second budget, including up to 1 second for session
-  cleanup, below Cadencr's 10-second host timeout. The child process is killed
+  selector ids and values match the live session selectors (same binary).
+  Host presentation metadata is added during discovery. Discovery shares one
+  9-second budget, including up to 1 second for session cleanup, below
+  Cadencr's 10-second host timeout. The child process is killed
   and reaped on every exit, including initialization failures.
 - The `mode` selector is returned alongside the model selector with each choice
   annotated with `_meta.cadencr.permissionMode`, so CadencR maps its mode chip
@@ -169,9 +170,12 @@ installing it. The settings import flow handles this location automatically.
 - Vibe releases are frequent (several per week). The connector only relies on
   stable ACP v1 surface (`initialize`, `session/new`, `session/close`,
   `configOptions`), so a CLI upgrade does not require a connector change.
-- The `thinking` config option Vibe exposes uses a non-standard category
-  (`thinking` instead of `thought_level`). It appears in Cadencr as a generic
-  selector, not as the native thinking-effort control.
+- Vibe advertises per-model `_meta.thinking_levels`. Discovery translates them
+  into `_meta.cadencr.supportsEffort` and `supportedEffortLevels`, which drive
+  CadencR's native vertical thinking-effort bars. The `thinking` selector is
+  also returned as `thought_level`, including for older Vibe releases that used
+  the `thinking` category. Its id and values stay unchanged so the live ACP
+  option remains addressable through `session/set_config_option`.
 - Durable resume: Vibe advertises `loadSession` (legacy load with replay
   suppression on the Cadencr side) and `session/close`. Cadencr handles both
   automatically.

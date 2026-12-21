@@ -3,12 +3,13 @@
 //! ACP exposes session configuration only after `session/new`, and Cadencr
 //! requires a verified model selector before a session exists. Discovery
 //! therefore opens a disposable ACP session in the requested workspace,
-//! reads the `configOptions` selectors from the `session/new` response,
-//! closes the session when the agent supports it, and returns them verbatim,
-//! except for the `mode` selector whose choices are annotated with the host
-//! permission-mode id (`_meta.cadencr.permissionMode`) so Cadencr can drive
-//! Vibe's session mode from its own mode chip. Because the same binary serves
-//! `run`, the live session will advertise the same selector ids and values.
+//! reads the `configOptions` selectors from the `session/new` response, and
+//! closes the session when the agent supports it. Model choices translate
+//! Vibe's `_meta.thinking_levels` into Cadencr's `_meta.cadencr` effort
+//! metadata. Mode choices are annotated with `_meta.cadencr.permissionMode`,
+//! and the thinking selector is exposed as `thought_level`. Because the same
+//! binary serves `run`, the live session advertises the same selector ids and
+//! values.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -32,12 +33,15 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const AUTH_HINT: &str = "Mistral Vibe credentials are missing or invalid. \
      Run `vibe --setup` (or export MISTRAL_API_KEY), then retry.";
 
-/// Discover the model and mode selectors for the workspace at `cwd`.
+/// Discover the model, mode, and thinking selectors for the workspace at `cwd`.
 ///
-/// The model selector is returned verbatim. The `mode` selector is returned
-/// with each choice annotated with `_meta.cadencr.permissionMode` so Cadencr
-/// maps its permission-mode chip onto Vibe's session modes (see CadencR's
+/// Model choices translate Vibe's `_meta.thinking_levels` into Cadencr's
+/// `_meta.cadencr` effort metadata. The `mode` selector is returned with each
+/// choice annotated with `_meta.cadencr.permissionMode` so Cadencr maps its
+/// permission-mode chip onto Vibe's session modes (see CadencR's
 /// `docs/PROVIDER_SPEC/PROVIDER_PACKAGE.md`, "Mode and access-mode selectors").
+/// The thinking selector is normalized to `thought_level` without changing its
+/// id or values.
 pub fn discover_model_options(cwd: &Path) -> Result<Vec<SessionConfigOption>, String> {
     let mut session = DiscoverySession::spawn(cwd)?;
     let discovered = session.discover();
@@ -244,8 +248,9 @@ impl DiscoverySession {
     }
 }
 
-/// Build the `models` output: the model selector verbatim, plus the `mode`
-/// selector with host permission-mode annotations on its choices.
+/// Build the `models` output: the model selector with host effort metadata,
+/// the `mode` selector with host permission-mode annotations, and the
+/// `thinking` selector exposed as `thought_level`.
 fn discovery_options(options: &[Value]) -> Vec<SessionConfigOption> {
     let mut discovered = Vec::new();
     if let Some(model) = model_select_option(options) {
@@ -253,6 +258,9 @@ fn discovery_options(options: &[Value]) -> Vec<SessionConfigOption> {
     }
     if let Some(mode) = mode_select_option(options) {
         discovered.push(mode);
+    }
+    if let Some(thinking) = thinking_select_option(options) {
+        discovered.push(thinking);
     }
     discovered
 }
@@ -326,8 +334,94 @@ fn annotate_mode_choices(option: &mut Value) {
     }
 }
 
+/// Translate Vibe's per-model `_meta.thinking_levels` into the host's
+/// `_meta.cadencr` effort metadata, preserving existing host fields.
+fn annotate_model_choices(option: &mut Value) {
+    fn annotate_array(choices: &mut [Value]) {
+        for choice in choices {
+            let Some(object) = choice.as_object_mut() else {
+                continue;
+            };
+            let levels = object
+                .get("_meta")
+                .and_then(|meta| meta.get("thinking_levels"))
+                .and_then(Value::as_array)
+                .and_then(|levels| {
+                    levels
+                        .iter()
+                        .map(|level| level.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                });
+            if let Some(levels) = levels {
+                let meta = object
+                    .entry("_meta")
+                    .or_insert_with(|| Value::Object(Default::default()));
+                let cadencr = meta
+                    .as_object_mut()
+                    .expect("freshly inserted _meta is an object")
+                    .entry("cadencr")
+                    .or_insert_with(|| Value::Object(Default::default()));
+                let cadencr = cadencr
+                    .as_object_mut()
+                    .expect("freshly inserted cadencr is an object");
+                cadencr.insert(
+                    "supportsEffort".to_string(),
+                    Value::Bool(!levels.is_empty()),
+                );
+                cadencr.insert("supportedEffortLevels".to_string(), json!(levels));
+            }
+            if let Some(nested) = object.get_mut("options").and_then(Value::as_array_mut) {
+                annotate_array(nested);
+            }
+        }
+    }
+    if let Some(choices) = option.get_mut("options").and_then(Value::as_array_mut) {
+        annotate_array(choices);
+    }
+}
+
+/// Find Vibe's thinking selector, accepting both the standard `thought_level`
+/// category and the legacy `thinking` category or id. The id and values stay
+/// verbatim so the live ACP option remains addressable.
+fn thinking_select_option(options: &[Value]) -> Option<SessionConfigOption> {
+    let candidate = options
+        .iter()
+        .find(|option| {
+            option.get("type").and_then(Value::as_str) == Some("select")
+                && matches!(
+                    option.get("category").and_then(Value::as_str),
+                    Some("thought_level") | Some("thinking")
+                )
+        })
+        .or_else(|| {
+            options.iter().find(|option| {
+                option.get("type").and_then(Value::as_str) == Some("select")
+                    && matches!(
+                        option.get("id").and_then(Value::as_str),
+                        Some("thinking") | Some("thought_level")
+                    )
+            })
+        })?;
+    let mut candidate = candidate.clone();
+    if let Some(object) = candidate.as_object_mut() {
+        object.insert(
+            "category".to_string(),
+            Value::String("thought_level".to_string()),
+        );
+    }
+    let option: SessionConfigOption = serde_json::from_value(candidate).ok()?;
+    let has_choices = match &option.kind {
+        agent_client_protocol::schema::v1::SessionConfigKind::Select(select) => {
+            select_offers_choices(&select.options)
+        }
+        _ => false,
+    };
+    has_choices.then_some(option)
+}
+
 /// Find the `select` option whose category is `model`, falling back to the
-/// conventional id `model`, and validate it through the ACP v1 types.
+/// conventional id `model`, annotate its effort metadata, and validate it
+/// through the ACP v1 types.
 fn model_select_option(options: &[Value]) -> Option<SessionConfigOption> {
     let candidate = options
         .iter()
@@ -340,7 +434,9 @@ fn model_select_option(options: &[Value]) -> Option<SessionConfigOption> {
                 .iter()
                 .find(|option| option.get("id").and_then(Value::as_str) == Some("model"))
         })?;
-    let option: SessionConfigOption = serde_json::from_value(candidate.clone()).ok()?;
+    let mut candidate = candidate.clone();
+    annotate_model_choices(&mut candidate);
+    let option: SessionConfigOption = serde_json::from_value(candidate).ok()?;
     let has_choices = match &option.kind {
         agent_client_protocol::schema::v1::SessionConfigKind::Select(select) => {
             select_offers_choices(&select.options)
@@ -383,7 +479,7 @@ fn rpc_error_message(request: &str, error: &Value) -> String {
 mod tests {
     use super::{
         discovery_options, host_permission_mode, mode_select_option, model_select_option,
-        rpc_error_message, AUTH_HINT,
+        rpc_error_message, thinking_select_option, AUTH_HINT,
     };
     use serde_json::{json, Value};
 
@@ -431,6 +527,65 @@ mod tests {
         let mut option = model_option();
         option.as_object_mut().unwrap().remove("category");
         assert!(model_select_option(&[option]).is_some());
+    }
+
+    #[test]
+    fn model_choices_translate_vibe_thinking_levels() {
+        let mut option = model_option();
+        option["options"][0]["_meta"] = json!({
+            "thinking_levels": ["low", "high"],
+            "cadencr": { "defaultEffortLevel": "low" }
+        });
+        let parsed = model_select_option(&[option]).expect("model selector expected");
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        let choice = &serialized["options"][0];
+        assert_eq!(choice["_meta"]["cadencr"]["supportsEffort"], json!(true));
+        assert_eq!(
+            choice["_meta"]["cadencr"]["supportedEffortLevels"],
+            json!(["low", "high"])
+        );
+        assert_eq!(
+            choice["_meta"]["cadencr"]["defaultEffortLevel"],
+            json!("low")
+        );
+        assert_eq!(choice["_meta"]["thinking_levels"], json!(["low", "high"]));
+        assert!(serialized["options"][1].get("_meta").is_none());
+    }
+
+    #[test]
+    fn grouped_model_choices_translate_thinking_levels() {
+        let mut option = model_option();
+        option["options"] = json!([
+            { "group": "builtin", "name": "Builtin", "options": [
+                {
+                    "value": "mistral-medium-3.5",
+                    "name": "Mistral Medium 3.5",
+                    "_meta": { "thinking_levels": ["medium", "high"] }
+                }
+            ] }
+        ]);
+        let parsed = model_select_option(&[option]).expect("grouped model selector expected");
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        let choice = &serialized["options"][0]["options"][0];
+        assert_eq!(choice["_meta"]["cadencr"]["supportsEffort"], json!(true));
+        assert_eq!(
+            choice["_meta"]["cadencr"]["supportedEffortLevels"],
+            json!(["medium", "high"])
+        );
+    }
+
+    #[test]
+    fn empty_thinking_levels_disable_effort() {
+        let mut option = model_option();
+        option["options"][0]["_meta"] = json!({ "thinking_levels": [] });
+        let parsed = model_select_option(&[option]).expect("model selector expected");
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        let choice = &serialized["options"][0];
+        assert_eq!(choice["_meta"]["cadencr"]["supportsEffort"], json!(false));
+        assert_eq!(
+            choice["_meta"]["cadencr"]["supportedEffortLevels"],
+            json!([])
+        );
     }
 
     fn vibe_mode_option() -> serde_json::Value {
@@ -515,6 +670,55 @@ mod tests {
             Some("bypassPermissions")
         );
         assert_eq!(host_permission_mode("something-else"), None);
+    }
+
+    fn vibe_thinking_option() -> serde_json::Value {
+        json!({
+            "id": "thinking",
+            "name": "Thinking",
+            "category": "thinking",
+            "type": "select",
+            "currentValue": "max",
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "high", "name": "High" },
+                { "value": "max", "name": "Max" },
+            ],
+        })
+    }
+
+    #[test]
+    fn thinking_selector_is_normalized_to_thought_level() {
+        let parsed =
+            thinking_select_option(&[vibe_thinking_option()]).expect("thinking selector expected");
+        assert_eq!(&*parsed.id.0, "thinking");
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["category"], json!("thought_level"));
+        assert_eq!(serialized["currentValue"], json!("max"));
+    }
+
+    #[test]
+    fn standard_thought_level_category_is_accepted() {
+        let mut option = vibe_thinking_option();
+        option["category"] = json!("thought_level");
+        assert!(thinking_select_option(&[option]).is_some());
+    }
+
+    #[test]
+    fn thinking_selector_must_offer_choices() {
+        let mut option = vibe_thinking_option();
+        option["options"] = json!([]);
+        assert!(thinking_select_option(&[option]).is_none());
+    }
+
+    #[test]
+    fn discovery_output_carries_the_thinking_selector() {
+        let options = vec![vibe_mode_option(), model_option(), vibe_thinking_option()];
+        let discovered = discovery_options(&options);
+        assert_eq!(discovered.len(), 3);
+        assert_eq!(&*discovered[2].id.0, "thinking");
+        let serialized = serde_json::to_value(&discovered[2]).unwrap();
+        assert_eq!(serialized["category"], json!("thought_level"));
     }
 
     #[test]
